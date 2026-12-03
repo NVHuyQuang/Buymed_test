@@ -1,6 +1,8 @@
 """Part 1 tests: classification priority, CSV edge cases, reconciliation, golden numbers."""
 import collections
+import contextlib
 import csv
+import io
 import json
 import os
 import tempfile
@@ -311,6 +313,71 @@ class WriteOutputsTest(unittest.TestCase):
             data = json.load(fh)
         self.assertEqual(set(data), {"valid_orders", "revenue_vnd", "revenue_by_customer"})
         self.assertEqual(data["revenue_vnd"], GOLDEN_REVENUE_VND)
+
+
+class EdgeInputTest(unittest.TestCase):
+    """Inputs that orders.csv does not contain, but the rules still cover."""
+
+    CRLF = "\r\n"
+
+    def _write(self, *data_lines):
+        """Write a CRLF CSV: the real header, then these lines verbatim."""
+        handle, path = tempfile.mkstemp(suffix=".csv")
+        text = self.CRLF.join([",".join(orders.HEADER)] + list(data_lines)) + self.CRLF
+        with os.fdopen(handle, "w", newline="", encoding="utf-8") as fh:
+            fh.write(text)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_blank_line_does_not_shift_later_row_numbers(self):
+        path = self._write("O001,C01,COMPLETED,100,VND",
+                           "",
+                           "O002,C01,PENDING,100,VND")
+        rows = orders.read_orders(path)
+        clean, excluded = orders.process_rows(rows)
+        self.assertEqual(len(clean), 1)
+        # O002 sits on physical line 4 of the file, not line 3.
+        self.assertEqual([(e.row, e.order_id) for e in excluded], [(4, "O002")])
+
+    def test_blank_line_is_not_counted_as_a_data_row(self):
+        path = self._write("O001,C01,COMPLETED,100,VND",
+                           "",
+                           "O002,C01,PENDING,100,VND")
+        rows = orders.read_orders(path)
+        clean, excluded = orders.process_rows(rows)
+        summary = orders.build_summary(clean)
+        self.assertEqual(len(orders.data_rows(rows)), 2)
+        orders.reconcile(rows, clean, excluded, summary)  # must not raise
+
+    def test_plus_signed_amount_is_missing_amount(self):
+        path = self._write("O001,C01,COMPLETED,+10,VND")
+        rows = orders.read_orders(path)
+        clean, excluded = orders.process_rows(rows)
+        self.assertEqual(clean, [])
+        self.assertEqual(excluded[0].reason, "MISSING_AMOUNT")
+
+    def test_plus_signed_amount_keeps_both_engines_in_step(self):
+        path = self._write("O001,C01,COMPLETED,+10,VND")
+        rows = orders.read_orders(path)
+        clean, excluded = orders.process_rows(rows)
+        summary = orders.build_summary(clean)
+        self.assertEqual(orders.sqlite_summary(rows), summary)
+        orders.reconcile(rows, clean, excluded, summary)  # must not raise
+
+    def test_negative_amount_still_parses_as_negative(self):
+        path = self._write("O001,C01,COMPLETED,-10,VND")
+        _, excluded = orders.process_rows(orders.read_orders(path))
+        self.assertEqual(excluded[0].reason, "NEGATIVE_AMOUNT")
+
+    def test_main_survives_a_file_with_no_valid_orders(self):
+        path = self._write("O001,C01,PENDING,100,VND")
+        out = tempfile.mkdtemp()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(orders.main([path, out]), 0)
+        self.assertIn("no valid orders", buffer.getvalue())
+        with open(os.path.join(out, "summary.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["valid_orders"], 0)
 
 
 if __name__ == "__main__":

@@ -33,10 +33,23 @@ DEFAULT_OUT_DIR = os.path.join(ROOT, "out")
 def read_orders(path):
     """Read the CSV as a list of raw field lists, header included.
 
-    Handles a UTF-8 BOM and CRLF line endings.
+    Handles a UTF-8 BOM and CRLF line endings. Blank lines are kept as
+    empty lists so that a row's position still matches its physical line
+    in the file; data_rows() is what skips them.
     """
     with open(path, newline="", encoding="utf-8-sig") as handle:
-        return [row for row in csv.reader(handle) if row]
+        return list(csv.reader(handle))
+
+
+def data_rows(rows):
+    """Return [(line_number, fields)] for every non-blank data row.
+
+    The header is line 1, so the first data row is line 2. A blank line
+    is skipped but still consumes a line number, so the numbers written
+    to excluded.csv are the ones a text editor shows.
+    """
+    return [(number, fields)
+            for number, fields in enumerate(rows[1:], start=2) if fields]
 
 
 def _parse_amount(text):
@@ -45,11 +58,14 @@ def _parse_amount(text):
     Assumption 1: a blank, whitespace-only or non-integer amount is treated
     as MISSING_AMOUNT, because the spec fixes the five reason codes and
     offers none for "unparseable". int() alone is too permissive here --
-    it accepts "1_000" -- so the digits are checked explicitly.
+    it accepts "1_000" and "+5" -- so the digits are checked explicitly.
+    A leading "-" is accepted so that the row can be reported as
+    NEGATIVE_AMOUNT; a leading "+" is not, which keeps this function in
+    step with the GLOB pair in sqlite_summary().
     """
     if not text:
         return None
-    body = text[1:] if text[0] in "+-" else text
+    body = text[1:] if text[0] == "-" else text
     if not body.isascii() or not body.isdigit():
         return None
     return int(text)
@@ -99,7 +115,7 @@ def process_rows(rows):
     seen = set()
     clean = []
     excluded = []
-    for row_number, fields in enumerate(rows[1:], start=2):
+    for row_number, fields in data_rows(rows):
         kept, dropped = classify(row_number, fields, seen)
         if kept is not None:
             clean.append(kept)
@@ -127,7 +143,7 @@ def naive_total(rows):
     no currency conversion.
     """
     total = 0
-    for fields in rows[1:]:
+    for _, fields in data_rows(rows):
         value = _parse_amount(fields[3].strip())
         if value is not None:
             total += value
@@ -150,7 +166,7 @@ def sqlite_summary(rows):
         "INSERT INTO raw VALUES (?, ?, ?, ?, ?, ?)",
         [
             (row_number,) + tuple(f.strip() for f in fields)
-            for row_number, fields in enumerate(rows[1:], start=2)
+            for row_number, fields in data_rows(rows)
         ],
     )
 
@@ -197,11 +213,12 @@ def reconcile(rows, clean, excluded, summary):
     Raises AssertionError if any invariant fails.
     """
     lines = []
-    data_rows = len(rows) - 1
+    data = data_rows(rows)
+    row_count = len(data)
 
-    assert len(clean) + len(excluded) == data_rows, "kept + excluded != data rows"
+    assert len(clean) + len(excluded) == row_count, "kept + excluded != data rows"
     lines.append("1. kept %d + excluded %d == %d data rows   OK"
-                 % (len(clean), len(excluded), data_rows))
+                 % (len(clean), len(excluded), row_count))
 
     customer_total = sum(summary["revenue_by_customer"].values())
     clean_total = sum(row.revenue_vnd for row in clean)
@@ -215,17 +232,18 @@ def reconcile(rows, clean, excluded, summary):
     lines.append("3. valid_orders == len(clean.csv) == %d, all order_id unique   OK"
                  % len(clean))
 
-    distinct = len({fields[0].strip() for fields in rows[1:]})
+    distinct = len({fields[0].strip() for _, fields in data})
     duplicates = sum(1 for row in excluded if row.reason == REASON_DUPLICATE)
-    assert duplicates == data_rows - distinct, "DUPLICATE count != rows - distinct ids"
+    assert duplicates == row_count - distinct, "DUPLICATE count != rows - distinct ids"
     lines.append("4. DUPLICATE %d == %d rows - %d distinct order_id   OK"
-                 % (duplicates, data_rows, distinct))
+                 % (duplicates, row_count, distinct))
 
     excluded_rows = [row.row for row in excluded]
     assert len(set(excluded_rows)) == len(excluded_rows), "a row number is listed twice"
-    assert all(2 <= number <= data_rows + 1 for number in excluded_rows), "row number out of range"
+    last_line = len(rows)
+    assert all(2 <= number <= last_line for number in excluded_rows), "row number out of range"
     lines.append("5. %d excluded row numbers, all unique and within 2..%d   OK"
-                 % (len(excluded_rows), data_rows + 1))
+                 % (len(excluded_rows), last_line))
 
     independent = sqlite_summary(rows)
     assert independent == summary, "sqlite recompute disagrees with the pipeline"
@@ -270,15 +288,19 @@ def main(argv):
     reasons = {}
     for row in excluded:
         reasons[row.reason] = reasons.get(row.reason, 0) + 1
-    top_customer = max(summary["revenue_by_customer"].items(), key=lambda kv: kv[1])
+    by_customer = summary["revenue_by_customer"]
+    top_customer = max(by_customer.items(), key=lambda kv: kv[1]) if by_customer else None
 
     print("input          : %s" % path)
     print("output         : %s" % out_dir)
-    print("data rows      : %d" % (len(rows) - 1))
+    print("data rows      : %d" % len(data_rows(rows)))
     print("valid orders   : %d" % summary["valid_orders"])
     print("revenue_vnd    : %d" % summary["revenue_vnd"])
     print("excluded       : %d  %s" % (len(excluded), reasons))
-    print("top customer   : %s (%d VND)" % top_customer)
+    if top_customer is None:
+        print("top customer   : -  (no valid orders)")
+    else:
+        print("top customer   : %s (%d VND)" % top_customer)
     print("draft report   : %d  <- naive sum of every amount cell" % naive_total(rows))
     print()
     print("reconciliation")
