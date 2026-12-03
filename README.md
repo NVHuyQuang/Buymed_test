@@ -9,6 +9,7 @@ orders.csv  report.txt  sample_v1.json  sample_v2.json   input files, unchanged
 src/orders_report.py    Part 1: clean, audit, reconcile
 src/pricing.py          Shared pricing engine for v1 and v2
 src/v1.py  src/v2.py    The two CLIs
+starter.py              The supplied stub, left untouched and unused; src/v1.py replaces it
 tests/                  122 tests (unittest, stdlib)
 out/                    Generated deliverables
 ```
